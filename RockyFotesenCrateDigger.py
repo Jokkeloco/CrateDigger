@@ -37,28 +37,70 @@ DEFAULT_CACHE_DIR = os.path.join(
     "RockyFotesenCrateDigger",
 )
 CACHE_POINTER_FILE = os.path.join(DEFAULT_CACHE_DIR, "cache_config.json")
+BOOTSTRAP_POINTER_FILE = os.path.join(
+    os.environ.get("APPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Roaming")),
+    "RockyFotesenCrateDigger",
+    "bootstrap_settings.json",
+)
 
 
-def _load_configured_cache_dir() -> str:
-    if os.path.exists(CACHE_POINTER_FILE):
+def _validate_and_prepare_cache_dir(raw_path: str) -> tuple[bool, str | None, str]:
+    import tempfile
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return False, None, "Please select a valid cache folder path."
+    try:
+        target = Path(cleaned).expanduser().resolve()
+    except OSError as exc:
+        return False, None, f"Invalid folder path: {exc}"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, None, f"Could not create folder: {exc}"
+    try:
+        with tempfile.NamedTemporaryFile(dir=target, prefix=".write_test_", delete=True) as tmp:
+            tmp.write(b"ok")
+            tmp.flush()
+    except OSError as exc:
+        return False, None, f"Folder is not writable: {exc}"
+    return True, os.path.normpath(str(target)), ""
+
+
+def _get_saved_cache_dir_or_none() -> str | None:
+    for ptr_file in (BOOTSTRAP_POINTER_FILE, CACHE_POINTER_FILE):
+        if not os.path.exists(ptr_file):
+            continue
         try:
-            with open(CACHE_POINTER_FILE, "r", encoding="utf-8") as pf:
+            with open(ptr_file, "r", encoding="utf-8") as pf:
                 cfg = json.load(pf)
             custom_dir = (cfg.get("cache_dir") or "").strip()
             if custom_dir:
-                norm_custom = os.path.normpath(custom_dir)
-                parent_check = Path(norm_custom)
-                if parent_check.exists() or parent_check.parent.exists():
-                    return norm_custom
+                ok, resolved, _ = _validate_and_prepare_cache_dir(custom_dir)
+                if ok and resolved:
+                    return resolved
         except Exception:
             pass
+    return None
+
+
+def _load_configured_cache_dir() -> str:
+    saved = _get_saved_cache_dir_or_none()
+    if saved:
+        return saved
     return DEFAULT_CACHE_DIR
 
 
 def _save_configured_cache_dir(cache_dir: str):
+    norm_dir = os.path.normpath(cache_dir)
     os.makedirs(DEFAULT_CACHE_DIR, exist_ok=True)
     with open(CACHE_POINTER_FILE, "w", encoding="utf-8") as pf:
-        json.dump({"cache_dir": os.path.normpath(cache_dir)}, pf, indent=2)
+        json.dump({"cache_dir": norm_dir}, pf, indent=2)
+    try:
+        os.makedirs(os.path.dirname(BOOTSTRAP_POINTER_FILE), exist_ok=True)
+        with open(BOOTSTRAP_POINTER_FILE, "w", encoding="utf-8") as bf:
+            json.dump({"cache_dir": norm_dir}, bf, indent=2)
+    except Exception:
+        pass
 
 
 def _seed_visual_styles_dir(styles_dir: str):
@@ -14380,6 +14422,156 @@ class CrateDiggerApp(ctk.CTk):
             except Exception:
                 pass
 
+class FirstRunSetupDialog(ctk.CTkToplevel):
+    """Built-in first-run modal prompt offering Recommended Settings vs. Manual Cache Folder selection."""
+
+    def __init__(self, master=None):
+        super().__init__(master)
+        self.title("Rocky Fotesen // Crate Digger — First-Time Setup")
+        self.geometry("620x250")
+        self.minsize(540, 230)
+        self.resizable(False, False)
+
+        self.selected_dir: str | None = None
+        self.recommended_dir: str = os.path.normpath(os.path.join(DEFAULT_CACHE_DIR, "Cache"))
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        header = ctk.CTkLabel(
+            self,
+            text="First-Run Cache & Database Setup",
+            font=ctk.CTkFont(size=19, weight="bold"),
+            anchor="w",
+        )
+        header.grid(row=0, column=0, padx=22, pady=(18, 6), sticky="ew")
+
+        body = ctk.CTkFrame(self)
+        body.grid(row=1, column=0, padx=22, pady=6, sticky="nsew")
+        body.grid_columnconfigure(0, weight=1)
+
+        desc = ctk.CTkLabel(
+            body,
+            text=(
+                "Crate Digger stores your SQLite library index, cover thumbnails, and waveform caches locally. "
+                "Choose Recommended Settings to launch right away, or pick a custom folder."
+            ),
+            justify="left",
+            anchor="w",
+            wraplength=540,
+        )
+        desc.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="w")
+
+        rec_lbl = ctk.CTkLabel(
+            body,
+            text=f"Recommended folder: {self.recommended_dir}",
+            font=ctk.CTkFont(size=12),
+            text_color="#9BA7CC",
+            justify="left",
+            anchor="w",
+            wraplength=540,
+        )
+        rec_lbl.grid(row=1, column=0, padx=14, pady=(0, 6), sticky="w")
+
+        self.error_label = ctk.CTkLabel(
+            body,
+            text="",
+            text_color="#E5534B",
+            anchor="w",
+            wraplength=540,
+        )
+        self.error_label.grid(row=2, column=0, padx=14, pady=(0, 8), sticky="w")
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=2, column=0, padx=22, pady=(8, 18), sticky="ew")
+
+        manual_btn = ctk.CTkButton(
+            footer,
+            text="Manually Select Cache Folder...",
+            fg_color="transparent",
+            border_width=1,
+            height=36,
+            command=self._on_manual_select,
+        )
+        manual_btn.pack(side="left")
+
+        recommended_btn = ctk.CTkButton(
+            footer,
+            text="Use Recommended Settings",
+            height=36,
+            command=self._on_use_recommended,
+        )
+        recommended_btn.pack(side="right")
+
+        self.update_idletasks()
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        w = self.winfo_width()
+        h = self.winfo_height()
+        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.grab_set()
+        self.focus_force()
+
+    def _on_use_recommended(self) -> None:
+        ok, resolved, err = _validate_and_prepare_cache_dir(self.recommended_dir)
+        if not ok or not resolved:
+            self.error_label.configure(text=err)
+            return
+        self.selected_dir = resolved
+        self.grab_release()
+        self.destroy()
+
+    def _on_manual_select(self) -> None:
+        initial = DEFAULT_CACHE_DIR if os.path.isdir(DEFAULT_CACHE_DIR) else os.path.expanduser("~")
+        chosen = filedialog.askdirectory(
+            parent=self,
+            title="Select Cache Folder for Crate Digger",
+            initialdir=initial,
+        )
+        if not chosen:
+            return
+        ok, resolved, err = _validate_and_prepare_cache_dir(chosen)
+        if not ok or not resolved:
+            self.error_label.configure(text=err)
+            return
+        self.selected_dir = resolved
+        self.grab_release()
+        self.destroy()
+
+    def _on_close(self) -> None:
+        if messagebox.askyesno(
+            "Exit Crate Digger?",
+            "No cache folder has been selected yet. Exit the application?",
+            parent=self,
+        ):
+            self.selected_dir = None
+            self.grab_release()
+            self.destroy()
+
+
+def _ensure_first_run_cache_dir() -> str | None:
+    existing = _get_saved_cache_dir_or_none()
+    if existing is not None:
+        return existing
+
+    root = ctk.CTk()
+    root.withdraw()
+    dlg = FirstRunSetupDialog(master=root)
+    root.wait_window(dlg)
+    chosen = dlg.selected_dir
+    root.destroy()
+
+    if chosen is not None:
+        _save_configured_cache_dir(chosen)
+    return chosen
+
+
 if __name__ == "__main__":
+    selected_cache_dir = _ensure_first_run_cache_dir()
+    if not selected_cache_dir:
+        raise SystemExit(0)
+    _apply_cache_paths(selected_cache_dir)
     app = CrateDiggerApp()
     app.mainloop()
